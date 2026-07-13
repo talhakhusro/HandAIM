@@ -20,16 +20,16 @@ def tip_distance(first_tip, second_tip):
 
 
 # Increase this value if the left-click gesture is difficult to trigger.
-shoot_distance = 0.3
+shoot_distance = 0.25
 
 # Ring and pinky are considered separated beyond this normalized distance.
-ring_pinky_separation = 0.06
+ring_pinky_separation = 0.1
 
 # Set this to True only when you want gestures to control the real mouse.
 mouse_outputs_enabled = True
 
 # Higher values make a smaller hand movement cover more of the screen.
-mouse_sensitivity = 1.5
+mouse_sensitivity = 3
 
 # Download the hand landmark model if not already present
 model_path = "hand_landmarker.task"
@@ -57,6 +57,9 @@ screen_height = ctypes.windll.user32.GetSystemMetrics(1)
 # These prevent us from repeatedly pressing a button on every camera frame.
 left_button_held = False
 right_button_held = False
+
+# Previous fingertip position, used to calculate relative movement each frame.
+previous_index_tip = None
 
 while True:
     ret, frame = cap.read()
@@ -103,13 +106,22 @@ while True:
         cv2.circle(frame, (px, py), 10, (0, 255, 0), -1)
 
         if mouse_outputs_enabled:
-            # The image is mirrored, so index left/right maps naturally to pointer left/right.
-            mouse_x = (index_tip.x - 0.5) * mouse_sensitivity + 0.5
-            mouse_y = (index_tip.y - 0.5) * mouse_sensitivity + 0.5
-            mouse.position = (
-                int(max(0, min(1, mouse_x)) * (screen_width - 1)),
-                int(max(0, min(1, mouse_y)) * (screen_height - 1)),
-            )
+            # Send the index fingertip's frame-to-frame change as relative movement.
+            # This is different from setting an absolute desktop cursor position.
+            if previous_index_tip is not None:
+                delta_x = (index_tip.x - previous_index_tip[0]) * screen_width
+                delta_y = (index_tip.y - previous_index_tip[1]) * screen_height
+                mouse.move(
+                    int(delta_x * mouse_sensitivity),
+                    int(delta_y * mouse_sensitivity),
+                )
+
+            previous_index_tip = (index_tip.x, index_tip.y)
+        else:
+            previous_index_tip = None
+    else:
+        # Avoid a large jump when the hand leaves the camera and returns.
+        previous_index_tip = None
 
     # Hold each mouse button while its gesture is active, then release it once.
     if mouse_outputs_enabled:
