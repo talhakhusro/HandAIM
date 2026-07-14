@@ -8,7 +8,7 @@ import urllib.request
 import os
 import math
 import ctypes
-from pynput.mouse import Button, Controller
+import pydirectinput
 
 
 def tip_distance(first_tip, second_tip):
@@ -31,6 +31,9 @@ mouse_outputs_enabled = True
 # Higher values make a smaller hand movement cover more of the screen.
 mouse_sensitivity = 3
 
+# Lower values reduce cursor jitter; higher values make it react faster.
+mouse_smoothing = 0.25
+
 # Download the hand landmark model if not already present
 model_path = "hand_landmarker.task"
 if not os.path.exists(model_path):
@@ -50,7 +53,8 @@ options = vision.HandLandmarkerOptions(
 detector = vision.HandLandmarker.create_from_options(options)
 
 cap = cv2.VideoCapture(0)
-mouse = Controller()
+# Avoid adding PyDirectInput's default pause after every camera-frame input.
+pydirectinput.PAUSE = 0
 screen_width = ctypes.windll.user32.GetSystemMetrics(0)
 screen_height = ctypes.windll.user32.GetSystemMetrics(1)
 
@@ -58,8 +62,8 @@ screen_height = ctypes.windll.user32.GetSystemMetrics(1)
 left_button_held = False
 right_button_held = False
 
-# Previous fingertip position, used to calculate relative movement each frame.
-previous_index_tip = None
+# Smoothed thumb-tip position from the prior frame, used for relative movement.
+previous_smoothed_thumb_tip = None
 
 while True:
     ret, frame = cap.read()
@@ -82,8 +86,8 @@ while True:
     if result.hand_landmarks:
         hand = result.hand_landmarks[0]
 
-        # Use fingertips only: index=8, middle=12, ring=16, pinky=20.
-        index_tip = hand[8]
+        # Use fingertips only: thumb=4, middle=12, ring=16, pinky=20.
+        thumb_tip = hand[4]
         middle_tip = hand[12]
         ring_tip = hand[16]
         pinky_tip = hand[20]
@@ -97,54 +101,68 @@ while True:
         # Right click: ring fingertip has moved away from the pinky fingertip.
         right_click = ring_pinky_distance >= ring_pinky_separation
 
-        # Landmark 8 is still the index fingertip
-        tip = index_tip
+        # Aim with the thumb tip (landmark 4).
+        tip = thumb_tip
         h, w, _ = frame.shape
         px, py = int(tip.x * w), int(tip.y * h)
 
-        # Draw dot on fingertip
-        cv2.circle(frame, (px, py), 10, (0, 255, 0), -1)
+        # Highlight the active aiming point clearly.
+        cv2.circle(frame, (px, py), 14, (0, 215, 255), 2)
+        cv2.circle(frame, (px, py), 5, (0, 215, 255), -1)
+        cv2.putText(frame, "THUMB AIM", (px + 16, py - 16),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 215, 255), 2)
 
         if mouse_outputs_enabled:
-            # Send the index fingertip's frame-to-frame change as relative movement.
-            # This is different from setting an absolute desktop cursor position.
-            if previous_index_tip is not None:
-                delta_x = (index_tip.x - previous_index_tip[0]) * screen_width
-                delta_y = (index_tip.y - previous_index_tip[1]) * screen_height
-                mouse.move(
-                    int(delta_x * mouse_sensitivity),
-                    int(delta_y * mouse_sensitivity),
+            # Exponential smoothing filters landmark noise before relative movement.
+            if previous_smoothed_thumb_tip is None:
+                smoothed_thumb_tip = (thumb_tip.x, thumb_tip.y)
+            else:
+                smoothed_thumb_tip = (
+                    previous_smoothed_thumb_tip[0] + mouse_smoothing * (thumb_tip.x - previous_smoothed_thumb_tip[0]),
+                    previous_smoothed_thumb_tip[1] + mouse_smoothing * (thumb_tip.y - previous_smoothed_thumb_tip[1]),
                 )
 
-            previous_index_tip = (index_tip.x, index_tip.y)
+            # Send the smoothed thumb tip's frame-to-frame change as relative movement.
+            if previous_smoothed_thumb_tip is not None:
+                # moveRel uses Windows SendInput input, which is accepted by
+                # more DirectX games than pynput input.
+                delta_x = (smoothed_thumb_tip[0] - previous_smoothed_thumb_tip[0]) * screen_width
+                delta_y = (smoothed_thumb_tip[1] - previous_smoothed_thumb_tip[1]) * screen_height
+                pydirectinput.moveRel(
+                    int(delta_x * mouse_sensitivity),
+                    int(delta_y * mouse_sensitivity),
+                    _pause=False,
+                )
+
+            previous_smoothed_thumb_tip = smoothed_thumb_tip
         else:
-            previous_index_tip = None
+            previous_smoothed_thumb_tip = None
     else:
         # Avoid a large jump when the hand leaves the camera and returns.
-        previous_index_tip = None
+        previous_smoothed_thumb_tip = None
 
     # Hold each mouse button while its gesture is active, then release it once.
     if mouse_outputs_enabled:
         if left_click and not left_button_held:
-            mouse.press(Button.left)
+            pydirectinput.mouseDown(button="left", _pause=False)
             left_button_held = True
         elif not left_click and left_button_held:
-            mouse.release(Button.left)
+            pydirectinput.mouseUp(button="left", _pause=False)
             left_button_held = False
 
         if right_click and not right_button_held:
-            mouse.press(Button.right)
+            pydirectinput.mouseDown(button="right", _pause=False)
             right_button_held = True
         elif not right_click and right_button_held:
-            mouse.release(Button.right)
+            pydirectinput.mouseUp(button="right", _pause=False)
             right_button_held = False
     else:
         # If outputs are disabled while a gesture is held, safely release it.
         if left_button_held:
-            mouse.release(Button.left)
+            pydirectinput.mouseUp(button="left", _pause=False)
             left_button_held = False
         if right_button_held:
-            mouse.release(Button.right)
+            pydirectinput.mouseUp(button="right", _pause=False)
             right_button_held = False
 
     cv2.putText(frame, f"left_click: {left_click}", (20, 35),
@@ -157,12 +175,14 @@ while True:
                 cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 255, 0), 2)
     cv2.putText(frame, f"sensitivity: {mouse_sensitivity}", (20, 155),
                 cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 255, 0), 2)
+    cv2.putText(frame, f"smoothing: {mouse_smoothing}", (20, 185),
+                cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 255, 0), 2)
 
     cv2.imshow("Feed", frame)
     if cv2.waitKey(1) & 0xFF == ord('q'):
         break
 
 cap.release()
-mouse.release(Button.left)
-mouse.release(Button.right)
+pydirectinput.mouseUp(button="left", _pause=False)
+pydirectinput.mouseUp(button="right", _pause=False)
 cv2.destroyAllWindows()
